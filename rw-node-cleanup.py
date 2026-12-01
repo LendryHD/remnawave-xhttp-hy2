@@ -6,7 +6,6 @@ import os
 from pathlib import Path
 import re
 import shlex
-import ssl
 import subprocess
 import sys
 import urllib.request
@@ -214,7 +213,7 @@ def cleanup(api, domain):
     print("Копии HY2, резервная пара, настройки и таймер удалены.")
     print("Пустой lock-файл намеренно оставлен для совместимости блокировки.")
 
-def node_plan(api, node_id):
+def node_plan(api, node_id, domain):
     nodes, hosts, profiles = api.snapshot()
     node = next((n for n in nodes if n["uuid"] == node_id), None)
     require(node is not None, "Нода не найдена")
@@ -227,11 +226,12 @@ def node_plan(api, node_id):
     delete_hosts, ambiguous = [], []
     for h in hosts:
         linked = h["nodes"]
-        same_address = h["address"].lower() == node["address"].lower()
+        same_address = h["address"].lower() in {node["address"].lower(), domain}
+        shared_address = any(n["uuid"] != node_id and n["address"].lower() == h["address"].lower() for n in nodes)
         same_profile = profile_id is not None and h["inbound"]["configProfileUuid"] == profile_id
-        if linked == [node_id] and same_address:
+        if linked == [node_id] and same_address and not shared_address:
             delete_hosts.append(h)
-        elif not linked and same_address and same_profile and exclusive:
+        elif not linked and same_address and same_profile and exclusive and not shared_address:
             delete_hosts.append(h)
         elif node_id in linked or same_address or (same_profile and exclusive):
             ambiguous.append(h)
@@ -244,8 +244,9 @@ def delete_node(api, domain, cfg):
         print(n["uuid"], n["name"], n["address"])
     node_id = uid(input("UUID ноды: ").strip())
     require(not cfg or cfg["NODE_UUID"] == node_id, "UUID не совпадает с HY2 настройками")
-    node, profile, hosts, ambiguous = node_plan(api, node_id)
+    node, profile, hosts, ambiguous = node_plan(api, node_id, domain)
     require(cfg or node["address"].lower() == domain, "Домен не совпадает с адресом ноды")
+    cleanup_plan(domain)
     print("Нода:", node["name"], node["address"], node_id)
     for h in hosts:
         print("Удаляемый хост:", h["uuid"], h["remark"], h["address"])
@@ -259,28 +260,31 @@ def delete_node(api, domain, cfg):
     remove_profile = bool(profile and confirm("Удаление профиля может убрать его инбаунды из сквадов.",
                                               "PROFILE " + profile["uuid"]))
     # Повторно проверяем план перед первым изменением.
-    require(node_plan(api, node_id) == (node, profile, hosts, ambiguous)
-            or stable_plan(node_plan(api, node_id)) == stable_plan((node, profile, hosts, ambiguous)),
+    require(stable_plan(node_plan(api, node_id, domain)) == stable_plan((node, profile, hosts, ambiguous)),
             "План изменился; начните заново")
     for h in hosts:
-        current = node_plan(api, node_id)
+        current = node_plan(api, node_id, domain)
         require(not current[3] and h in current[2], "Связи хоста изменились")
         api.call("/hosts/" + uid(h["uuid"]), "DELETE")
         print("Хост удалён:", h["uuid"])
-    current = node_plan(api, node_id)
+    current = node_plan(api, node_id, domain)
     require(not current[2] and not current[3], "Появились связанные хосты")
     api.call("/nodes/" + node_id, "DELETE")
     print("Нода удалена:", node_id)
     if remove_profile:
-        _, remaining_hosts, remaining_profiles = api.snapshot()
+        remaining_nodes, remaining_hosts, remaining_profiles = api.snapshot()
         pid = profile["uuid"]
         p = next((p for p in remaining_profiles if p["uuid"] == pid), None)
         require(p is not None and not p["nodes"] and p["config"] == profile["config"]
-                and not any(h["inbound"]["configProfileUuid"] == pid for h in remaining_hosts),
+                and not any(h["inbound"]["configProfileUuid"] == pid for h in remaining_hosts)
+                and not any(n["configProfile"]["activeConfigProfileUuid"] == pid for n in remaining_nodes),
                 "Профиль изменился или используется; профиль сохранён")
         api.call("/config-profiles/" + uid(pid), "DELETE")
         print("Профиль удалён:", pid)
-    cleanup(api, domain)
+    if references(api.snapshot()[2], domain):
+        print("HY2 сохранена: сертификат ещё указан в профиле. После исправления используйте пункт 2.")
+    else:
+        cleanup(api, domain)
 
 def stable_plan(plan):
     n, p, h, a = plan
